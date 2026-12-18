@@ -1,0 +1,107 @@
+name: Build KylinKernel (GKI arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag (留空则自动生成 日期+类型)'
+        required: false
+        default: ''
+      build_type:
+        description: 'Build type (仅在 version 为空时生效)'
+        required: false
+        default: 'Test'
+        type: choice
+        options:
+          - Release
+          - Test
+          - Dev
+      optimization:
+        description: 'Enable -O3'
+        required: false
+        default: false
+        type: boolean
+      lto:
+        description: 'LTO mode'
+        required: false
+        default: 'thin'
+        type: choice
+        options:
+          - thin
+          - full
+      clean:
+        description: 'Clean build tree (mrproper) only'
+        required: false
+        default: false
+        type: boolean
+      jobs:
+        description: 'Parallel jobs (0 = nproc)'
+        required: false
+        default: '0'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # merge_config / localversion 可能需要完整历史
+
+      - name: Free disk space
+        # Full LTO 产物很大，先腾点空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex \
+            git libssl-dev libelf-dev python3 xxd
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ github.ref_name }}-
+
+      - name: Download Clang toolchain
+        run: |
+          mkdir -p ~/toolchains
+          # 按你脚本的版本固定，也可换成其它 CI 预编译 clang
+          git clone --depth=1 \
+            https://gitlab.com/LineageOS/android_prebuilts_clang_kernel/linux-x86/clang-r547379.git \
+            ~/toolchains/clang-r547379
+          ~/toolchains/clang-r547379/bin/clang --version
+
+      - name: Clean build tree (if requested)
+        if: ${{ inputs.clean }}
+        run: make O=out ARCH=arm64 LLVM=1 mrproper
+
+      - name: Build kernel
+        env:
+          VERSION:      ${{ inputs.version }}
+          BUILD_TYPE:   ${{ inputs.build_type }}
+          ENABLE_O3:    ${{ inputs.optimization && '1' || '0' }}
+          LTO_MODE:     ${{ inputs.lto }}
+          JOBS:         ${{ inputs.jobs }}
+          CLANG_BIN:    /home/runner/toolchains/clang-r547379/bin
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Upload kernel Image & modules
+        uses: actions/upload-artifact@v4
+        with:
+          name: KylinKernel-${{ env.BUILD_DATE }}-${{ env.BUILD_TYPE }}
+          path: |
+            out/arch/arm64/boot/Image
+            modules_out/
+          if-no-files-found: error
+          retention-days: 30
