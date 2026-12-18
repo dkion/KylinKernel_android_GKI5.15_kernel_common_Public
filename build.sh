@@ -3,105 +3,37 @@ set -e
 
 ARCH=arm64
 LLVM=1
-JOBS=$(nproc)
+JOBS=${JOBS:-$(nproc)}
 OUT=out
-CLANG_DIR=~/toolchains/clang-x86/clang-r547379/bin
+CLANG_DIR=${CLANG_DIR:-${CLANG_BIN}}
 MODULES_OUT=modules_out
 
+[ -n "$CLANG_DIR" ] || { echo "[ERROR] CLANG_DIR not set"; exit 1; }
 export PATH=${CLANG_DIR}:${PATH}
+export CCACHE_DIR="$HOME/.ccache" CCACHE_COMPILERCHECK=content
 
-GREEN='\033[0;32m'
-NC='\033[0m'
+GREEN='\033[0;32m'; RED='\033[0;31m'; NC='\033[0m'
 log() { echo -e "${GREEN}[BUILD]${NC} $1"; }
-err() { echo -e "\033[0m[ERROR] $1"; exit 1; }
+err() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 
-set_version() {
-    [ -z "$VERSION" ] && return
-    sed -i "s/^EXTRAVERSION.*/EXTRAVERSION = -${VERSION}/" Makefile
-    log "Version: ${VERSION}"
-}
-
-# prompt helper: reads a single character, returns lowercased via tr (dash-safe)
-ask_yesno() {
-    # $1 = prompt text ; sets REPLY_VAL=1/0
-    while true; do
-        read -r -p "$1" ans
-        ans=$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')
-        case "$ans" in
-            y|yes) REPLY_VAL=1; return 0 ;;
-            n|no|"") REPLY_VAL=0; return 0 ;;
-            *) log "Invalid input, please enter Y or N"; continue ;;
-        esac
-    done
-}
-
-O3=
-VERSION=
-JOBS_SET=
-LTO=
-while getopts "v:j:col:" opt; do
-    case $opt in
-        v) VERSION="$OPTARG" ;;
-        j) JOBS="$OPTARG" ;;
-        c) make O=$OUT ARCH=$ARCH LLVM=1 mrproper; exit 0 ;;
-        o) O3=1 ;;
-        l)
-            case "$OPTARG" in
-                thin|full) LTO="$OPTARG" ;;
-                *) err "Invalid LTO mode '$OPTARG' (use: thin | full)" ;;
-            esac
-            ;;
-        *) err "Invalid option" ;;
-    esac
-done
-shift $((OPTIND - 1))
-
-# Auto kernel version from date + build type (unless overridden with -v)
+# ---- Version ----
 if [ -z "$VERSION" ]; then
     DATE=$(date +%y%m%d)
-    log "Build date: ${DATE}"
-    while true; do
-        read -r -p "Build type? [R]elease / [T]est / [D]ev (default: Test): " choice
-        choice=$(printf '%s' "$choice" | tr '[:upper:]' '[:lower:]')
-        case "$choice" in
-            r|release) TYPE="Release" ;;
-            t|test|"") TYPE="Test" ;;
-            d|dev) TYPE="Dev" ;;
-            *) log "Invalid input, please enter R, T or D"; continue ;;
-        esac
-        break
-    done
+    TYPE=${BUILD_TYPE:-Test}
+    case "$TYPE" in Release|Test|Dev) ;; *) TYPE=Test ;; esac
     VERSION="KylinKernel-${DATE}-${TYPE}"
-    log "Auto version: ${VERSION}"
 fi
+# 防止 sed 注入
+[[ "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]] || err "Invalid VERSION: $VERSION"
 
-set_version
+sed -i "s/^EXTRAVERSION.*/EXTRAVERSION = -${VERSION}/" Makefile
+log "Version: ${VERSION}"
 
-# Ask for -O3 unless already forced via -o flag
-if [ -z "$O3" ]; then
-    ask_yesno "Enable -O3 optimization? [Y]es / [N]o (default: No): "
-    O3=$REPLY_VAL
-fi
-
-# Ask for LTO mode unless already forced via -l flag
-if [ -z "$LTO" ]; then
-    while true; do
-        read -r -p "LTO mode? [T]hin / [F]ull (default: Thin): " choice
-        choice=$(printf '%s' "$choice" | tr '[:upper:]' '[:lower:]')
-        case "$choice" in
-            t|thin|"") LTO="thin"; break ;;
-            f|full) LTO="full"; break ;;
-            *) log "Invalid input, please enter T or F"; continue ;;
-        esac
-    done
-fi
-
+# ---- Config ----
 log "Config..."
 make O=$OUT ARCH=$ARCH LLVM=1 gki_defconfig
 
-# Optional local fragment kconfig_override (merged on top of gki_defconfig)
-# e.g. "# CONFIG_ZRAM is not set" to temporarily disable a feature.
-# Delete/rename the file to build the full-featured kernel again.
+# kconfig_override fragment（可选，放仓库根目录）
 if [ -f kconfig_override ]; then
     log "Merging kconfig_override:"
     sed 's/^/    /' kconfig_override
@@ -110,35 +42,50 @@ if [ -f kconfig_override ]; then
     make O=$OUT ARCH=$ARCH LLVM=1 olddefconfig
 fi
 
-# LTO mode (default: thin, gki_defconfig's own setting).
-# Applied last so it composes with any kconfig_override fragment.
-if [ "$LTO" = "full" ]; then
-    log "LTO: FULL (CONFIG_LTO_CLANG_FULL=y) - link peak RAM 20-30GB+"
-    scripts/config --file $OUT/.config -d LTO_CLANG_THIN -e LTO_CLANG_FULL
-    make O=$OUT ARCH=$ARCH LLVM=1 olddefconfig
-    grep -q '^CONFIG_LTO_CLANG_FULL=y' $OUT/.config \
-        || err "Failed to enable CONFIG_LTO_CLANG_FULL"
-else
-    log "LTO: ThinLTO (default)"
-fi
+# ---- LTO ----
+LTO_MODE=${LTO_MODE:-thin}
+case "$LTO_MODE" in
+    thin) log "LTO: ThinLTO (default)" ;;
+    full)
+        log "LTO: FULL (CONFIG_LTO_CLANG_FULL=y) - link peak RAM 20-30GB+"
+        scripts/config --file $OUT/.config -d LTO_CLANG_THIN -e LTO_CLANG_FULL
+        make O=$OUT ARCH=$ARCH LLVM=1 olddefconfig
+        grep -q '^CONFIG_LTO_CLANG_FULL=y' $OUT/.config \
+            || err "Failed to enable CONFIG_LTO_CLANG_FULL"
+        ;;
+    *) err "Invalid LTO mode '$LTO_MODE'" ;;
+esac
 
-log "Building kernel -j${JOBS}..."
+# ---- O3 ----
 CFLAGS_EXTRA=
-if [ "$O3" = "1" ]; then
+if [ "$ENABLE_O3" = "1" ]; then
     log "Optimization: -O3 enabled (via KCFLAGS)"
     CFLAGS_EXTRA="KCFLAGS=-O3"
 fi
-# Use KCFLAGS (not KBUILD_CFLAGS) so the kernel's full built-in flag set is preserved.
-# Passing KBUILD_CFLAGS on the command line would clobber all kbuild defaults.
-make O=$OUT ARCH=$ARCH LLVM=1 $CFLAGS_EXTRA -j${JOBS} Image modules
 
+# ---- Build ----
+log "Building kernel -j${JOBS}..."
+make O=$OUT ARCH=$ARCH LLVM=1 $CFLAGS_EXTRA -j"${JOBS}" Image modules \
+    CC="ccache clang"
+
+# ---- Collect modules (去重防覆盖) ----
 log "Collecting modules..."
-rm -rf ${MODULES_OUT}
-mkdir -p ${MODULES_OUT}
-find ${OUT} -name "*.ko" -exec cp {} ${MODULES_OUT}/ \;
-cp drivers/moon/*.ko ${MODULES_OUT}/ 2>/dev/null || true
+rm -rf ${MODULES_OUT}; mkdir -p ${MODULES_OUT}
+find ${OUT} -name "*.ko" | sort -u | while read -r ko; do
+    rel="${ko#"${OUT}"/}"; rel="${rel//\//_}"
+    cp "$ko" "${MODULES_OUT}/${rel}"
+done
+# out-of-tree moon 模块（若在 out/ 下则 find 已覆盖）
+if ls ${OUT}/drivers/moon/*.ko >/dev/null 2>&1; then
+    cp ${OUT}/drivers/moon/*.ko ${MODULES_OUT}/
+fi
 
 log "Done!"
 log "  Image:   ${OUT}/arch/arm64/boot/Image"
-log "  Modules: ${MODULES_OUT}/"
 ls -lh ${MODULES_OUT}/
+
+# 导出给 workflow 上传命名用
+{
+    echo "BUILD_DATE=$(date +%y%m%d)"
+    echo "BUILD_TYPE=${TYPE:-Custom}"
+} >> "$GITHUB_ENV"
